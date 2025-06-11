@@ -1,0 +1,21 @@
+# Qt Creator
+*.pro.user
+*.pro.user.*
+.qtcreator/
+.qmake.stash
+
+# Сборка
+build-*/
+Makefile*
+*.o
+*.obj
+*.dll
+*.exe
+*.so
+*.dylib
+
+# Mac OS
+.DS_Store
+
+# Windows
+Thumbs.db
