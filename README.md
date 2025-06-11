@@ -33,7 +33,7 @@ FileXorTool/
 
 ## Сборка
 
-###Сборка через QMake + MinGW
+### Сборка через QMake + MinGW
 - cd C:\Projects\FileXorTool
 - mkdir build
 - cd build
