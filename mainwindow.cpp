@@ -300,21 +300,29 @@ void MainWindow::onFileProgressChanged(qint64 bytesProcessed, qint64 totalBytes)
         return;
     }
 
-    const int percent = static_cast<int>((bytesProcessed * 100) / totalBytes);
-
-    QString sizeText;
-    if (totalBytes >= 1024 * 1024) {
-        sizeText = QString("%1/%2 МБ")
-                       .arg(bytesProcessed / (1024 * 1024))
-                       .arg(totalBytes / (1024 * 1024));
-    } else {
-        sizeText = QString("%1/%2 КБ")
-                       .arg(bytesProcessed / 1024)
-                       .arg(qMax<qint64>(1, totalBytes / 1024));
+    const bool fileDone = bytesProcessed >= totalBytes;
+    // Обновляем не чаще 10 раз в секунду, но финальное значение — всегда.
+    if (!fileDone && m_progressThrottle.isValid() && m_progressThrottle.elapsed() < 100) {
+        return;
     }
+    m_progressThrottle.restart();
 
-    ui->progressBar->setValue(percent);
-    ui->label_Status->setText(QString("Обработка %1 (%2%)").arg(sizeText).arg(percent));
+    const double fileFraction =
+        static_cast<double>(bytesProcessed) / static_cast<double>(totalBytes);
+    const int queueSize = qMax(1, static_cast<int>(pendingFiles.size()));
+    const double queueFraction =
+        (static_cast<double>(currentFileIndex) + fileFraction) / queueSize;
+
+    ui->progressBar->setValue(
+        qBound(0, static_cast<int>(queueFraction * 100.0), 100));
+
+    const QString fileName =
+        QFileInfo(pendingFiles.value(currentFileIndex)).fileName();
+    updateStatus(QString("%1 (%2 из %3) — %4%")
+                     .arg(fileName)
+                     .arg(currentFileIndex + 1)
+                     .arg(queueSize)
+                     .arg(static_cast<int>(fileFraction * 100.0)));
 }
 
 void MainWindow::onFileFinished(const QString& inputPath,

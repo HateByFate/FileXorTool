@@ -1,6 +1,7 @@
 #ifndef MAINWINDOW_H
 #define MAINWINDOW_H
 
+#include <QElapsedTimer>
 #include <QHash>
 #include <QMainWindow>
 #include <QPair>
@@ -74,6 +75,8 @@ private:
 
     bool m_running = false;       // сессия запущена (Start нажат, Stop ещё нет)
     bool m_stopRequested = false; // Stop нажат, ждём завершения текущего файла
+
+    QElapsedTimer m_progressThrottle;
 
     void startScanAndProcess();
     void startNextFileInQueue();
