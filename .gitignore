@@ -2,17 +2,24 @@
 *.pro.user
 *.pro.user.*
 .qtcreator/
+*.autosave
 .qmake.stash
 
 # Сборка
-build-*/
-Makefile*
+/build/
+/build-*/
+/Makefile*
+/tests/build/
+/tests/integration/build/
 *.o
 *.obj
 *.dll
 *.exe
 *.so
 *.dylib
+
+# Результаты упаковки
+/dist/
 
 # Mac OS
 .DS_Store

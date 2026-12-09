@@ -1,50 +1,72 @@
 #include "mainwindow.h"
-#include "ui_mainwindow.h"
 #include "fileprocessor.h"
+#include "ui_mainwindow.h"
 
-#include <QFileDialog>
 #include <QDir>
+#include <QFile>
+#include <QFileDialog>
 #include <QFileInfo>
-#include <QThread>
 #include <QRegularExpressionValidator>
+#include <QThread>
 #include <QTimer>
 
-MainWindow::MainWindow(QWidget *parent)
+namespace {
+
+//! Одинаковые ли каталоги (с учётом симлинков). Пути могут не существовать.
+bool sameDirectory(const QString& first, const QString& second)
+{
+    if (first.isEmpty() || second.isEmpty()) {
+        return false;
+    }
+    const QString canonicalFirst = QFileInfo(first).canonicalFilePath();
+    const QString canonicalSecond = QFileInfo(second).canonicalFilePath();
+    return !canonicalFirst.isEmpty() && canonicalFirst == canonicalSecond;
+}
+
+} // namespace
+
+MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent)
     , ui(new Ui::MainWindow)
 {
     ui->setupUi(this);
 
-    // Установим валидатор для HEX-ключа (ровно 16 шестнадцатеричных символов)
-    // Вместо QRegExpValidator используем QRegularExpressionValidator
-    QRegularExpression rx("^[0-9A-Fa-f]{16}$");
-    ui->lineEdit_KeyHex->setValidator(new QRegularExpressionValidator(rx, this));
+    // Ровно 16 шестнадцатеричных символов — 8 байт ключа.
+    const QRegularExpression keyPattern(QStringLiteral("^[0-9A-Fa-f]{16}$"));
+    ui->lineEdit_KeyHex->setValidator(new QRegularExpressionValidator(keyPattern, this));
 
-    // По умолчанию «Разовый запуск», поэтому блокируем поле интервала
     ui->radio_OneShot->setChecked(true);
     ui->spin_PollInterval->setEnabled(false);
-
-    // По умолчанию «Перезаписать»
     ui->radio_Overwrite->setChecked(true);
 
-    // Таймер для периодического сканирования (пока не запущен)
     scanTimer = new QTimer(this);
     connect(scanTimer, &QTimer::timeout, this, &MainWindow::onScanTimeout);
 
-    // Изначально кнопка «Остановить» неактивна
     ui->btn_Stop->setEnabled(false);
+    ui->progressBar->setValue(0);
 
     updateStatus("Ожидаю запуска...");
 }
 
 MainWindow::~MainWindow()
 {
+    // Останавливаем рабочий поток, чтобы он не обращался к удалённым объектам.
+    if (scanTimer) {
+        scanTimer->stop();
+    }
+    if (currentWorker) {
+        currentWorker->requestCancel();
+    }
+    if (currentThread) {
+        currentThread->quit();
+        currentThread->wait(5000);
+    }
     delete ui;
 }
 
 void MainWindow::on_btn_BrowseSource_clicked()
 {
-    QString dir = QFileDialog::getExistingDirectory(this, "Выберите папку с исходниками");
+    const QString dir = QFileDialog::getExistingDirectory(this, "Выберите папку с исходниками");
     if (!dir.isEmpty()) {
         ui->lineEdit_SourceFolder->setText(dir);
     }
@@ -52,7 +74,7 @@ void MainWindow::on_btn_BrowseSource_clicked()
 
 void MainWindow::on_btn_BrowseOutput_clicked()
 {
-    QString dir = QFileDialog::getExistingDirectory(this, "Выберите папку для результатов");
+    const QString dir = QFileDialog::getExistingDirectory(this, "Выберите папку для результатов");
     if (!dir.isEmpty()) {
         ui->lineEdit_OutputFolder->setText(dir);
     }
@@ -60,184 +82,155 @@ void MainWindow::on_btn_BrowseOutput_clicked()
 
 void MainWindow::on_radio_Timer_toggled(bool checked)
 {
-    // Если включён таймерный режим, активируем поле интервала
     ui->spin_PollInterval->setEnabled(checked);
 }
 
 void MainWindow::on_btn_Start_clicked()
 {
-    // Считываем настройки с UI
     loadSettingsFromUi();
 
-    // Проверяем валидность
     if (settings.sourceFolder.isEmpty() || settings.outputFolder.isEmpty()) {
         updateStatus("Ошибка: укажите исходную и выходную папки.");
+        return;
+    }
+    if (!QFileInfo(settings.sourceFolder).isDir()) {
+        updateStatus("Ошибка: исходная папка не найдена.");
         return;
     }
     if (settings.fileMask.isEmpty()) {
         updateStatus("Ошибка: укажите маску файлов.");
         return;
     }
-    if (settings.xorKey.size() != 8) {
+    if (!settings.xorKeyValid) {
         updateStatus("Ошибка: ключ должен состоять из 16 hex-символов (8 байт).");
         return;
     }
+    if (settings.useTimer && settings.pollIntervalSec <= 0) {
+        updateStatus("Ошибка: интервал опроса должен быть больше нуля.");
+        return;
+    }
+    if (settings.overwriteMode == Settings::Overwrite
+        && sameDirectory(settings.sourceFolder, settings.outputFolder)) {
+        updateStatus("Ошибка: выходная папка совпадает с исходной, а выбран режим "
+                     "«Перезаписать». Выберите другую папку или режим со счётчиком.");
+        return;
+    }
 
-    // Блокируем Start, активируем Stop
-    ui->btn_Start->setEnabled(false);
-    ui->btn_Stop->setEnabled(true);
+    m_running = true;
+    m_stopRequested = false;
 
     alreadyProcessed.clear();
     pendingFiles.clear();
     currentFileIndex = 0;
 
+    ui->btn_Start->setEnabled(false);
+    ui->btn_Stop->setEnabled(true);
+
     if (settings.useTimer) {
-        // Запускаем таймер
-        scanTimer->start(settings.pollIntervalSec * 1000);
-        updateStatus(QString("Таймер запущен. Следующий запуск через %1 сек.")
-                         .arg(settings.pollIntervalSec));
-    } else {
-        // Разовый запуск
-        startScanAndProcess();
+        scanTimer->setInterval(settings.pollIntervalSec * 1000);
     }
+
+    startScanAndProcess();
 }
 
 void MainWindow::on_btn_Stop_clicked()
 {
-    // Остановим таймер, если он активен
-    if (settings.useTimer && scanTimer->isActive()) {
-        scanTimer->stop();
-    }
-    // Пометим текущую обработку как отменённую
+    m_stopRequested = true;
+    scanTimer->stop();
+
     if (currentWorker) {
         currentWorker->requestCancel();
     }
-    ui->btn_Start->setEnabled(true);
+
     ui->btn_Stop->setEnabled(false);
-    updateStatus("Остановлено по запросу пользователя.");
-}
 
-void MainWindow::loadSettingsFromUi()
-{
-    settings.sourceFolder   = ui->lineEdit_SourceFolder->text();
-    settings.fileMask       = ui->lineEdit_FileMask->text();
-    settings.outputFolder   = ui->lineEdit_OutputFolder->text();
-    settings.deleteOriginal = ui->check_DeleteOriginal->isChecked();
-
-    // Режим перезаписи
-    if (ui->radio_Overwrite->isChecked()) {
-        settings.overwriteMode = Settings::Overwrite;
-    } else {
-        settings.overwriteMode = Settings::AddCounter;
+    if (!currentWorker) {
+        // Рабочего потока нет (например, таймер ждал следующего скана).
+        onQueueDrained();
+        return;
     }
 
-    // Режим работы: разовый или таймер
-    if (ui->radio_Timer->isChecked()) {
-        settings.useTimer       = true;
-        settings.pollIntervalSec = ui->spin_PollInterval->value();
-    } else {
-        settings.useTimer = false;
-        settings.pollIntervalSec = 0;
-    }
-
-    // Разбор HEX-строки в QByteArray (8 байт)
-    QString hexString = ui->lineEdit_KeyHex->text();
-    QByteArray keyBytes;
-    keyBytes.reserve(8);
-    for (int i = 0; i < 16; i += 2) {
-        bool ok = false;
-        QByteArray byteHex = hexString.mid(i, 2).toUtf8();
-        char byteValue = static_cast<char>(byteHex.toInt(&ok, 16));
-        if (!ok) {
-            keyBytes.clear();
-            break;
-        }
-        keyBytes.append(byteValue);
-    }
-    settings.xorKey = keyBytes;
+    updateStatus("Останавливаю...");
 }
 
 void MainWindow::startScanAndProcess()
 {
-    // Сканируем каталог по маске
-    QDir dir(settings.sourceFolder);
-    QStringList filters;
-    filters << settings.fileMask;
-    QStringList names = dir.entryList(filters, QDir::Files | QDir::NoSymLinks);
-
-    pendingFiles.clear();
-    for (const QString& fname : names) {
-        QString fullPath = dir.absoluteFilePath(fname);
-        if (settings.useTimer) {
-            if (!alreadyProcessed.contains(fullPath)) {
-                pendingFiles.append(fullPath);
-            }
-        } else {
-            pendingFiles.append(fullPath);
-        }
+    if (!m_running) {
+        return;
     }
-
-    if (pendingFiles.isEmpty()) {
-        updateStatus("Файлов для обработки не найдено.");
-        ui->btn_Start->setEnabled(true);
-        ui->btn_Stop->setEnabled(false);
+    if (m_stopRequested) {
+        onQueueDrained();
         return;
     }
 
+    const QDir sourceDir(settings.sourceFolder);
+    const QStringList names = sourceDir.entryList(QStringList{settings.fileMask},
+                                                  QDir::Files | QDir::NoSymLinks);
+
+    pendingFiles.clear();
+    for (const QString& name : names) {
+        const QString fullPath = sourceDir.absoluteFilePath(name);
+        if (settings.useTimer && alreadyProcessed.contains(fullPath)) {
+            continue;
+        }
+        pendingFiles.append(fullPath);
+    }
+
     currentFileIndex = 0;
+
+    if (pendingFiles.isEmpty()) {
+        onQueueDrained("Файлов для обработки не найдено.");
+        return;
+    }
+
     startNextFileInQueue();
 }
 
 void MainWindow::onScanTimeout()
 {
-    updateStatus(QString("Таймер: сканирование папки %1 …").arg(settings.sourceFolder));
     startScanAndProcess();
+}
+
+QString MainWindow::buildOutputPath(const QFileInfo& source) const
+{
+    const QDir outputDir(settings.outputFolder);
+    const QString name = source.fileName();
+
+    if (settings.overwriteMode == Settings::Overwrite) {
+        return outputDir.absoluteFilePath(name);
+    }
+
+    const QString base = source.completeBaseName();
+    const QString suffix = source.suffix();
+    const QString tail = suffix.isEmpty() ? QString() : QStringLiteral(".") + suffix;
+
+    QString candidate = name;
+    for (int counter = 1; QFile::exists(outputDir.absoluteFilePath(candidate)); ++counter) {
+        candidate = base + QStringLiteral("(") + QString::number(counter) + QStringLiteral(")") + tail;
+    }
+    return outputDir.absoluteFilePath(candidate);
 }
 
 void MainWindow::startNextFileInQueue()
 {
-    if (currentFileIndex >= pendingFiles.size()) {
-        // Все файлы очереди обработаны
-        if (settings.useTimer) {
-            updateStatus(QString("Все найденные файлы обработаны. Ждём следующий запуск через %1 сек.")
-                             .arg(settings.pollIntervalSec));
-            ui->progressBar->setValue(0);
-            ui->btn_Start->setEnabled(false);
-            ui->btn_Stop->setEnabled(true);
-        } else {
-            updateStatus("Обработка завершена (разовый запуск).");
-            ui->progressBar->setValue(0);
-            ui->btn_Start->setEnabled(true);
-            ui->btn_Stop->setEnabled(false);
-        }
+    if (!m_running) {
+        return;
+    }
+    if (m_stopRequested || currentFileIndex >= pendingFiles.size()) {
+        onQueueDrained();
         return;
     }
 
-    QString inputPath = pendingFiles[currentFileIndex];
-    QFileInfo fi(inputPath);
-    QString baseName = fi.completeBaseName();
-    QString suffix   = fi.suffix();
+    const QString inputPath = pendingFiles.at(currentFileIndex);
+    const QFileInfo sourceInfo(inputPath);
+    const QString outputPath = buildOutputPath(sourceInfo);
 
-    // Формируем имя выходного файла
-    QString candidate = settings.outputFolder + "/" + fi.fileName();
-    if (settings.overwriteMode == Settings::AddCounter) {
-        int counter = 1;
-        while (QFile::exists(candidate)) {
-            candidate = settings.outputFolder + "/" +
-                        baseName + "(" + QString::number(counter) + ")." + suffix;
-            ++counter;
-        }
-    }
-    QString outputPath = candidate;
-
-    // Создаём FileProcessor и QThread
     currentWorker = new FileProcessor(inputPath, outputPath,
-                                      settings.xorKey,
-                                      static_cast<int>(settings.overwriteMode),
-                                      settings.deleteOriginal);
+                                      settings.xorKey, settings.deleteOriginal);
     currentThread = new QThread;
 
     currentWorker->moveToThread(currentThread);
+
     connect(currentThread, &QThread::started, currentWorker, &FileProcessor::process);
     connect(currentWorker, &FileProcessor::progressChanged,
             this, &MainWindow::onFileProgressChanged);
@@ -245,13 +238,13 @@ void MainWindow::startNextFileInQueue()
             this, &MainWindow::onFileFinished);
     connect(currentWorker, &FileProcessor::finished,
             currentThread, &QThread::quit);
-    connect(currentWorker, &FileProcessor::finished,
-            currentWorker, &FileProcessor::deleteLater);
     connect(currentThread, &QThread::finished,
-            currentThread, &QThread::deleteLater);
+            currentWorker, &QObject::deleteLater);
+    connect(currentThread, &QThread::finished,
+            currentThread, &QObject::deleteLater);
 
-    updateStatus(QString("Старт обработки файла %1 (%2 из %3)…")
-                     .arg(fi.fileName())
+    updateStatus(QString("Старт обработки файла %1 (%2 из %3)...")
+                     .arg(sourceInfo.fileName())
                      .arg(currentFileIndex + 1)
                      .arg(pendingFiles.size()));
     currentThread->start();
@@ -259,39 +252,107 @@ void MainWindow::startNextFileInQueue()
 
 void MainWindow::onFileProgressChanged(qint64 bytesProcessed, qint64 totalBytes)
 {
-    if (totalBytes > 0) {
-        int percent = static_cast<int>((bytesProcessed * 100) / totalBytes);
-        ui->progressBar->setValue(percent);
-        ui->label_Status->setText(
-            QString("Обработка %1/%2 МБ (%3%)")
-                .arg(bytesProcessed / (1024*1024))
-                .arg(totalBytes / (1024*1024))
-                .arg(percent)
-            );
+    if (totalBytes <= 0) {
+        return;
     }
+
+    const int percent = static_cast<int>((bytesProcessed * 100) / totalBytes);
+    ui->progressBar->setValue(percent);
+    ui->label_Status->setText(
+        QString("Обработка %1/%2 МБ (%3%)")
+            .arg(bytesProcessed / (1024 * 1024))
+            .arg(totalBytes / (1024 * 1024))
+            .arg(percent));
 }
 
-void MainWindow::onFileFinished(const QString& inputPath, const QString& outputPath,
-                                bool success, const QString& errorString)
+void MainWindow::onFileFinished(const QString& inputPath,
+                                const QString& outputPath,
+                                bool success,
+                                const QString& errorString)
 {
-    QFileInfo fi(inputPath);
+    Q_UNUSED(outputPath)
+
+    const QFileInfo sourceInfo(inputPath);
     if (success) {
         if (settings.useTimer) {
             alreadyProcessed.insert(inputPath);
         }
-        updateStatus(QString("Файл %1 успешно обработан.").arg(fi.fileName()));
+        updateStatus(QString("Файл %1 успешно обработан.").arg(sourceInfo.fileName()));
     } else {
         updateStatus(QString("Ошибка обработки %1: %2")
-                         .arg(fi.fileName())
-                         .arg(errorString));
-        // Если ошибка, не добавляем в alreadyProcessed, чтобы попытаться заново позже
+                         .arg(sourceInfo.fileName(), errorString));
     }
 
     currentWorker = nullptr;
     currentThread = nullptr;
 
+    if (m_stopRequested) {
+        onQueueDrained();
+        return;
+    }
+
     ++currentFileIndex;
     startNextFileInQueue();
+}
+
+void MainWindow::onQueueDrained(const QString& idleText)
+{
+    ui->progressBar->setValue(0);
+
+    if (m_stopRequested) {
+        finishRun("Остановлено по запросу пользователя.");
+        return;
+    }
+
+    if (settings.useTimer) {
+        // Сессия продолжается: ждём следующего скана.
+        updateStatus(idleText.isEmpty()
+                         ? QString("Все найденные файлы обработаны. "
+                                   "Следующий запуск через %1 сек.")
+                               .arg(settings.pollIntervalSec)
+                         : idleText);
+        scanTimer->start();
+        return;
+    }
+
+    finishRun(idleText.isEmpty() ? QStringLiteral("Обработка завершена.")
+                                 : idleText);
+}
+
+void MainWindow::finishRun(const QString& text)
+{
+    m_running = false;
+    m_stopRequested = false;
+
+    scanTimer->stop();
+    ui->progressBar->setValue(0);
+    updateStatus(text);
+    ui->btn_Start->setEnabled(true);
+    ui->btn_Stop->setEnabled(false);
+}
+
+void MainWindow::loadSettingsFromUi()
+{
+    settings.sourceFolder = ui->lineEdit_SourceFolder->text().trimmed();
+    settings.fileMask = ui->lineEdit_FileMask->text().trimmed();
+    settings.outputFolder = ui->lineEdit_OutputFolder->text().trimmed();
+    settings.deleteOriginal = ui->check_DeleteOriginal->isChecked();
+
+    settings.overwriteMode = ui->radio_Overwrite->isChecked()
+                                 ? Settings::Overwrite
+                                 : Settings::AddCounter;
+
+    if (ui->radio_Timer->isChecked()) {
+        settings.useTimer = true;
+        settings.pollIntervalSec = ui->spin_PollInterval->value();
+    } else {
+        settings.useTimer = false;
+        settings.pollIntervalSec = 0;
+    }
+
+    const QByteArray hex = ui->lineEdit_KeyHex->text().toLatin1();
+    settings.xorKeyValid = xorcodec::parseHexKey(
+        hex.constData(), static_cast<std::size_t>(hex.size()), settings.xorKey);
 }
 
 void MainWindow::updateStatus(const QString& text)

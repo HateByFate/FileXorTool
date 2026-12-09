@@ -2,21 +2,34 @@
 #define FILEPROCESSOR_H
 
 #include <QObject>
-#include <QString>
-#include <QByteArray>
 #include <QMutex>
+#include <QString>
 
-class FileProcessor : public QObject {
+#include "xorcodec.h"
+
+/*! Обрабатывает один файл в отдельном потоке: читает блоками по 1 МиБ,
+ *  применяет XOR и пишет результат.
+ *
+ *  Запись идёт через QSaveFile, то есть во временный файл с последующей
+ *  атомарной подменой. Поэтому при ошибке или отмене недописанный результат
+ *  не остаётся на диске, а существующий файл не портится до успешного
+ *  завершения.
+ */
+class FileProcessor : public QObject
+{
     Q_OBJECT
+
 public:
     FileProcessor(const QString& inputPath,
                   const QString& outputPath,
-                  const QByteArray& xorKey,
-                  int overwriteMode, // 0 = Overwrite, 1 = AddCounter
-                  bool deleteOrig);
+                  const xorcodec::Key& xorKey,
+                  bool deleteOriginal);
 
-    void process();             // запуск обработки (вызывается в отдельном потоке)
-    void requestCancel();       // отметить флаг отмены
+    //! Запуск обработки. Вызывается в рабочем потоке.
+    void process();
+
+    //! Потокобезопасный запрос отмены: обработка остановится на границе блока.
+    void requestCancel();
 
 signals:
     void progressChanged(qint64 bytesProcessed, qint64 totalBytes);
@@ -28,14 +41,14 @@ signals:
 private:
     QString m_inputPath;
     QString m_outputPath;
-    QByteArray m_xorKey; // ровно 8 байт
-    int     m_overwriteMode;
-    bool    m_deleteOrig;
+    xorcodec::Key m_xorKey;
+    bool m_deleteOriginal;
 
-    QMutex  m_mutex;
-    bool    m_cancelRequested = false;
+    QMutex m_mutex;
+    bool m_cancelRequested = false;
 
-    void reportError(const QString& err);
+    bool isCancelRequested();
+    void reportError(const QString& error);
 };
 
 #endif // FILEPROCESSOR_H
