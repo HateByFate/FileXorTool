@@ -6,6 +6,7 @@
 #include <cstdio>
 
 #include "fileprocessor.h"
+#include "maskfilter.h"
 #include "xorcodec.h"
 
 namespace {
@@ -73,7 +74,8 @@ int main(int argc, char** argv)
     {
         const QString in = dir.filePath("a.bin");
         const QString out = dir.filePath("out/a.bin");
-        const QByteArray data = QByteArray("hello world, 0123456789, binary\0\xff", 37);
+        const char sample[] = "hello world, 0123456789, binary\0\xff";
+        const QByteArray data(sample, sizeof(sample) - 1);
         check(writeFile(in, data), "запись входа");
 
         const Result r = run(in, out, key, false);
@@ -107,7 +109,11 @@ int main(int argc, char** argv)
 
         const Result r = run(in, out, key, false);
         check(r.called && r.success, "перезапись успешна");
-        check(readFile(out).size() == 8, "длина выхода совпадает с входом");
+
+        QByteArray expected = QByteArrayLiteral("abcdefgh");
+        xorcodec::applyXor(reinterpret_cast<unsigned char*>(expected.data()),
+                           static_cast<std::size_t>(expected.size()), key, 0);
+        check(readFile(out) == expected, "содержимое перезаписи корректно");
     }
 
     // 4. Удаление исходника после успеха.
@@ -148,6 +154,25 @@ int main(int argc, char** argv)
             }
         }
         check(!leftovers, "после отмены не осталось временных файлов");
+    }
+
+    // 6. Разбор масок: строка с ';' должна давать список шаблонов,
+    //    иначе entryList ищет один несуществующий glob.
+    {
+        const QStringList filters = splitFileMask("*.txt; report.bin ;;");
+        check(filters.size() == 2, "маска разбирается на два шаблона");
+        check(filters.value(0) == QLatin1String("*.txt"), "первый шаблон");
+        check(filters.value(1) == QLatin1String("report.bin"), "второй шаблон, пробелы срезаны");
+
+        const QString sub = dir.filePath("mask");
+        check(QDir().mkpath(sub), "подпапка для масок");
+        check(writeFile(sub + QLatin1String("/a.txt"), "1"), "файл a.txt");
+        check(writeFile(sub + QLatin1String("/b.bin"), "1"), "файл b.bin");
+        check(writeFile(sub + QLatin1String("/c.md"), "1"), "файл c.md");
+
+        const QStringList found =
+            QDir(sub).entryList(splitFileMask("*.txt;*.bin"), QDir::Files);
+        check(found.size() == 2, "entryList находит файлы по двум маскам");
     }
 
     if (g_failed == 0) {

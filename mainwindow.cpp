@@ -1,5 +1,6 @@
 #include "mainwindow.h"
 #include "fileprocessor.h"
+#include "maskfilter.h"
 #include "ui_mainwindow.h"
 
 #include <QDir>
@@ -40,6 +41,7 @@ MainWindow::MainWindow(QWidget* parent)
     ui->radio_Overwrite->setChecked(true);
 
     scanTimer = new QTimer(this);
+    scanTimer->setSingleShot(true); // следующий скан — только после обработки очереди
     connect(scanTimer, &QTimer::timeout, this, &MainWindow::onScanTimeout);
 
     ui->btn_Stop->setEnabled(false);
@@ -59,7 +61,9 @@ MainWindow::~MainWindow()
     }
     if (currentThread) {
         currentThread->quit();
-        currentThread->wait(5000);
+        if (!currentThread->wait(5000)) {
+            qWarning("Рабочий поток не завершился за 5 секунд");
+        }
     }
     delete ui;
 }
@@ -109,8 +113,14 @@ void MainWindow::on_btn_Start_clicked()
         updateStatus("Ошибка: интервал опроса должен быть больше нуля.");
         return;
     }
-    if (settings.overwriteMode == Settings::Overwrite
-        && sameDirectory(settings.sourceFolder, settings.outputFolder)) {
+
+    const bool sameFolders = sameDirectory(settings.sourceFolder, settings.outputFolder);
+    if (sameFolders && settings.useTimer) {
+        updateStatus("Ошибка: в режиме таймера выходная папка должна отличаться от "
+                     "исходной, иначе результаты попадут в следующий скан.");
+        return;
+    }
+    if (sameFolders && settings.overwriteMode == Settings::Overwrite) {
         updateStatus("Ошибка: выходная папка совпадает с исходной, а выбран режим "
                      "«Перезаписать». Выберите другую папку или режим со счётчиком.");
         return;
@@ -158,19 +168,25 @@ void MainWindow::startScanAndProcess()
     if (!m_running) {
         return;
     }
+    if (currentWorker) {
+        // Защита от повторного скана, пока идёт обработка.
+        return;
+    }
     if (m_stopRequested) {
         onQueueDrained();
         return;
     }
 
+    scanTimer->stop();
+
     const QDir sourceDir(settings.sourceFolder);
-    const QStringList names = sourceDir.entryList(QStringList{settings.fileMask},
+    const QStringList names = sourceDir.entryList(splitFileMask(settings.fileMask),
                                                   QDir::Files | QDir::NoSymLinks);
 
     pendingFiles.clear();
     for (const QString& name : names) {
         const QString fullPath = sourceDir.absoluteFilePath(name);
-        if (settings.useTimer && alreadyProcessed.contains(fullPath)) {
+        if (settings.useTimer && isAlreadyProcessed(fullPath)) {
             continue;
         }
         pendingFiles.append(fullPath);
@@ -211,6 +227,30 @@ QString MainWindow::buildOutputPath(const QFileInfo& source) const
     return outputDir.absoluteFilePath(candidate);
 }
 
+bool MainWindow::isAlreadyProcessed(const QString& path) const
+{
+    const auto it = alreadyProcessed.constFind(path);
+    if (it == alreadyProcessed.constEnd()) {
+        return false;
+    }
+
+    const QFileInfo info(path);
+    if (!info.exists()) {
+        return false;
+    }
+
+    return it->first == info.lastModified().toMSecsSinceEpoch()
+           && it->second == info.size();
+}
+
+void MainWindow::markProcessed(const QString& path)
+{
+    const QFileInfo info(path);
+    alreadyProcessed.insert(path,
+                            qMakePair(info.lastModified().toMSecsSinceEpoch(),
+                                      info.size()));
+}
+
 void MainWindow::startNextFileInQueue()
 {
     if (!m_running) {
@@ -219,6 +259,9 @@ void MainWindow::startNextFileInQueue()
     if (m_stopRequested || currentFileIndex >= pendingFiles.size()) {
         onQueueDrained();
         return;
+    }
+    if (currentWorker) {
+        return; // уже обрабатываем файл
     }
 
     const QString inputPath = pendingFiles.at(currentFileIndex);
@@ -247,6 +290,7 @@ void MainWindow::startNextFileInQueue()
                      .arg(sourceInfo.fileName())
                      .arg(currentFileIndex + 1)
                      .arg(pendingFiles.size()));
+    ui->progressBar->setValue(0);
     currentThread->start();
 }
 
@@ -257,12 +301,20 @@ void MainWindow::onFileProgressChanged(qint64 bytesProcessed, qint64 totalBytes)
     }
 
     const int percent = static_cast<int>((bytesProcessed * 100) / totalBytes);
+
+    QString sizeText;
+    if (totalBytes >= 1024 * 1024) {
+        sizeText = QString("%1/%2 МБ")
+                       .arg(bytesProcessed / (1024 * 1024))
+                       .arg(totalBytes / (1024 * 1024));
+    } else {
+        sizeText = QString("%1/%2 КБ")
+                       .arg(bytesProcessed / 1024)
+                       .arg(qMax<qint64>(1, totalBytes / 1024));
+    }
+
     ui->progressBar->setValue(percent);
-    ui->label_Status->setText(
-        QString("Обработка %1/%2 МБ (%3%)")
-            .arg(bytesProcessed / (1024 * 1024))
-            .arg(totalBytes / (1024 * 1024))
-            .arg(percent));
+    ui->label_Status->setText(QString("Обработка %1 (%2%)").arg(sizeText).arg(percent));
 }
 
 void MainWindow::onFileFinished(const QString& inputPath,
@@ -275,7 +327,7 @@ void MainWindow::onFileFinished(const QString& inputPath,
     const QFileInfo sourceInfo(inputPath);
     if (success) {
         if (settings.useTimer) {
-            alreadyProcessed.insert(inputPath);
+            markProcessed(inputPath);
         }
         updateStatus(QString("Файл %1 успешно обработан.").arg(sourceInfo.fileName()));
     } else {

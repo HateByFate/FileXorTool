@@ -1,8 +1,9 @@
 #ifndef MAINWINDOW_H
 #define MAINWINDOW_H
 
+#include <QHash>
 #include <QMainWindow>
-#include <QSet>
+#include <QPair>
 #include <QStringList>
 #include <QTimer>
 
@@ -62,7 +63,11 @@ private:
     // Очередь обработки
     QStringList pendingFiles;
     int currentFileIndex = 0;
-    QSet<QString> alreadyProcessed; // только в режиме таймера
+
+    // Только в режиме таймера: путь -> (время изменения, размер) на момент
+    // успешной обработки. Файл с тем же именем и новым содержимым обработается
+    // снова.
+    QHash<QString, QPair<qint64, qint64>> alreadyProcessed;
 
     class FileProcessor* currentWorker = nullptr;
     QThread* currentThread = nullptr;
@@ -75,6 +80,9 @@ private:
     void onQueueDrained(const QString& idleText = QString());
     void finishRun(const QString& text);
     QString buildOutputPath(const QFileInfo& source) const;
+
+    bool isAlreadyProcessed(const QString& path) const;
+    void markProcessed(const QString& path);
 
     void loadSettingsFromUi();
     void updateStatus(const QString& text);

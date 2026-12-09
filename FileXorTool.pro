@@ -10,11 +10,13 @@ SOURCES += \
     main.cpp \
     mainwindow.cpp \
     fileprocessor.cpp \
+    maskfilter.cpp \
     xorcodec.cpp
 
 HEADERS += \
     mainwindow.h \
     fileprocessor.h \
+    maskfilter.h \
     xorcodec.h
 
 FORMS += \

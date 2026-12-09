@@ -142,6 +142,9 @@ void FileProcessor::process()
         emit progressChanged(bytesProcessed, totalBytes);
     }
 
+    // Закрываем вход до удаления: на Windows открытый файл не удаляется.
+    inFile.close();
+
     if (!outFile.commit()) {
         reportError(QString("Не удалось сохранить результат: %1")
                         .arg(outFile.errorString()));

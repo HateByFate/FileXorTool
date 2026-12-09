@@ -19,8 +19,10 @@ INCLUDEPATH += ../..
 SOURCES += \
     fp_test.cpp \
     ../../fileprocessor.cpp \
+    ../../maskfilter.cpp \
     ../../xorcodec.cpp
 
 HEADERS += \
     ../../fileprocessor.h \
+    ../../maskfilter.h \
     ../../xorcodec.h
